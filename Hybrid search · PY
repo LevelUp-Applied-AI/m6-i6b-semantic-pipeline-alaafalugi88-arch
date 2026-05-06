@@ -1,0 +1,118 @@
+"""
+Tier 1 — Hybrid Search
+
+Combines DistilBERT semantic similarity with TF-IDF keyword similarity:
+
+    hybrid_score = alpha * semantic_score + (1 - alpha) * tfidf_score
+
+alpha = 1.0 -> pure semantic, alpha = 0.0 -> pure keyword.
+
+Both component scores are cosine similarities and live in roughly the same
+[0, 1] range, so a simple linear blend is well-defined without normalization.
+"""
+
+import numpy as np
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+
+from semantic_pipeline import compute_embeddings
+
+
+# ---------- TF-IDF side ----------------------------------------------------
+
+def build_tfidf_index(corpus_texts):
+    """Fit a TF-IDF vectorizer on the corpus once."""
+    vectorizer = TfidfVectorizer(stop_words="english", lowercase=True)
+    tfidf_matrix = vectorizer.fit_transform(corpus_texts)
+    return vectorizer, tfidf_matrix
+
+
+def tfidf_scores(query_text, vectorizer, tfidf_matrix):
+    """Cosine similarity of the query against every TF-IDF row."""
+    q_vec = vectorizer.transform([query_text])
+    return cosine_similarity(q_vec, tfidf_matrix).flatten()
+
+
+# ---------- Semantic side --------------------------------------------------
+
+def semantic_scores(query_emb, corpus_embeddings):
+    """Cosine similarity scores for the query embedding."""
+    q_norm = np.linalg.norm(query_emb)
+    c_norms = np.linalg.norm(corpus_embeddings, axis=1)
+    denom = np.where(q_norm * c_norms == 0, 1e-9, q_norm * c_norms)
+    return (corpus_embeddings @ query_emb) / denom
+
+
+# ---------- Hybrid blend ---------------------------------------------------
+
+def hybrid_search(query_text, query_emb, corpus_embeddings, corpus_texts,
+                  vectorizer, tfidf_matrix, alpha=0.5, top_k=5):
+    """Blend semantic and TF-IDF scores by alpha and return top-k.
+
+    Returns a list of dicts with the component scores so you can inspect
+    where each result is coming from.
+    """
+    sem = semantic_scores(query_emb, corpus_embeddings)
+    kw = tfidf_scores(query_text, vectorizer, tfidf_matrix)
+    hybrid = alpha * sem + (1.0 - alpha) * kw
+
+    top_idx = np.argsort(hybrid)[::-1][:top_k]
+    return [
+        {
+            "rank": rank + 1,
+            "index": int(i),
+            "text": corpus_texts[i],
+            "hybrid": float(hybrid[i]),
+            "semantic": float(sem[i]),
+            "tfidf": float(kw[i]),
+        }
+        for rank, i in enumerate(top_idx)
+    ]
+
+
+def alpha_sweep(query_text, query_emb, corpus_embeddings, corpus_texts,
+                vectorizer, tfidf_matrix, alphas=(0.3, 0.5, 0.7, 1.0),
+                top_k=5):
+    """Run hybrid_search across several alphas and return a dict alpha -> results."""
+    return {
+        a: hybrid_search(
+            query_text, query_emb, corpus_embeddings, corpus_texts,
+            vectorizer, tfidf_matrix, alpha=a, top_k=top_k,
+        )
+        for a in alphas
+    }
+
+
+# ---------- Demo -----------------------------------------------------------
+
+if __name__ == "__main__":
+    from transformers import AutoTokenizer, AutoModel
+    from semantic_pipeline import load_and_preprocess
+
+    df = load_and_preprocess("data/climate_articles.csv")
+    texts = df["text"].tolist()
+
+    tokenizer = AutoTokenizer.from_pretrained("distilbert-base-uncased")
+    model = AutoModel.from_pretrained("distilbert-base-uncased")
+    model.eval()
+
+    corpus_embs = compute_embeddings(texts, tokenizer, model)
+    vec, tfidf = build_tfidf_index(texts)
+
+    with open("data/example_queries.txt") as f:
+        queries = [line.strip() for line in f if line.strip()]
+
+    for q in queries:
+        q_emb = compute_embeddings([q], tokenizer, model)[0]
+        sweep = alpha_sweep(q, q_emb, corpus_embs, texts, vec, tfidf)
+        print(f"\n=== Query: {q} ===")
+        for a, results in sweep.items():
+            label = "pure semantic" if a == 1.0 else f"alpha={a}"
+            print(f"\n  [{label}] top-5:")
+            for r in results:
+                print(
+                    f"   #{r['rank']} idx={r['index']:>3}  "
+                    f"hybrid={r['hybrid']:.3f} "
+                    f"(sem={r['semantic']:.3f}, tfidf={r['tfidf']:.3f})  "
+                    f"| {r['text'][:80]}..."
+                )
