@@ -1,0 +1,120 @@
+"""
+Tier 2 — Entity-Aware Search
+
+Two ways NER results can shape semantic search:
+
+1. Hard filter — restrict to documents that contain at least one entity
+   of a given label (e.g., ORG, GPE, PERSON).
+2. Soft boost — additively reward documents that mention a specific named
+   entity the user cares about (e.g., "IPCC").
+"""
+
+import numpy as np
+
+from semantic_pipeline import compute_embeddings
+
+
+def _cosine(query_emb, corpus_embeddings):
+    q_norm = np.linalg.norm(query_emb)
+    c_norms = np.linalg.norm(corpus_embeddings, axis=1)
+    denom = np.where(q_norm * c_norms == 0, 1e-9, q_norm * c_norms)
+    return (corpus_embeddings @ query_emb) / denom
+
+
+def filter_by_entity_type(query_emb, corpus_embeddings, corpus_texts,
+                          entity_df, entity_label, top_k=5):
+    """Semantic search restricted to docs containing >=1 entity of `entity_label`.
+
+    Returns up to top_k (text, score) tuples. May return fewer if the corpus
+    has fewer matching docs.
+    """
+    keep = set(
+        entity_df.loc[entity_df["entity_label"] == entity_label, "text_index"]
+    )
+    if not keep:
+        return []
+
+    sims = _cosine(query_emb, corpus_embeddings)
+    mask = np.array(
+        [i in keep for i in range(len(corpus_texts))], dtype=bool
+    )
+    sims_masked = np.where(mask, sims, -np.inf)
+
+    top_idx = np.argsort(sims_masked)[::-1][:top_k]
+    return [
+        (corpus_texts[i], float(sims_masked[i]))
+        for i in top_idx if sims_masked[i] > -np.inf
+    ]
+
+
+def boost_by_entity(query_emb, corpus_embeddings, corpus_texts,
+                    entity_df, target_entity, boost=0.15, top_k=5):
+    """Semantic search where docs mentioning `target_entity` get an additive boost.
+
+    Matching is case-insensitive substring on entity_text, so 'IPCC' will hit
+    both 'IPCC' and 'the IPCC report'.
+    """
+    needle = target_entity.lower()
+    matches = entity_df["entity_text"].str.lower().str.contains(
+        needle, regex=False, na=False
+    )
+    boosted_docs = set(entity_df.loc[matches, "text_index"])
+
+    sims = _cosine(query_emb, corpus_embeddings)
+    bumps = np.array(
+        [boost if i in boosted_docs else 0.0
+         for i in range(len(corpus_texts))]
+    )
+    final = sims + bumps
+
+    top_idx = np.argsort(final)[::-1][:top_k]
+    return [
+        {
+            "text": corpus_texts[i],
+            "score": float(final[i]),
+            "base_similarity": float(sims[i]),
+            "boost_applied": float(bumps[i]),
+        }
+        for i in top_idx
+    ]
+
+
+# ---------- Demo -----------------------------------------------------------
+
+if __name__ == "__main__":
+    from transformers import AutoTokenizer, AutoModel
+    from semantic_pipeline import load_and_preprocess, run_ner
+
+    df = load_and_preprocess("data/climate_articles.csv")
+    texts = df["text"].tolist()
+    entities = run_ner(texts)
+
+    tokenizer = AutoTokenizer.from_pretrained("distilbert-base-uncased")
+    model = AutoModel.from_pretrained("distilbert-base-uncased")
+    model.eval()
+    corpus_embs = compute_embeddings(texts, tokenizer, model)
+
+    with open("data/example_queries.txt") as f:
+        queries = [line.strip() for line in f if line.strip()]
+
+    for q in queries:
+        q_emb = compute_embeddings([q], tokenizer, model)[0]
+
+        print(f"\n=== Query: {q} ===")
+
+        print("\n  [Filter: must contain ORG]")
+        for text, score in filter_by_entity_type(
+            q_emb, corpus_embs, texts, entities, "ORG", top_k=5
+        ):
+            print(f"   {score:.3f}  | {text[:90]}...")
+
+        print("\n  [Boost: 'IPCC' (+0.15)]")
+        for r in boost_by_entity(
+            q_emb, corpus_embs, texts, entities, "IPCC",
+            boost=0.15, top_k=5,
+        ):
+            tag = "BOOSTED" if r["boost_applied"] > 0 else "       "
+            print(
+                f"   {r['score']:.3f}  ({tag}, base={r['base_similarity']:.3f})"
+                f"  | {r['text'][:80]}..."
+            )

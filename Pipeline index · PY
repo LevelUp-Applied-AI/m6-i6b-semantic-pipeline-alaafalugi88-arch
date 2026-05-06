@@ -1,0 +1,277 @@
+"""
+Tier 3 — Pipeline Architecture for Scale
+
+Splits the pipeline into:
+
+* Indexer   one-time work: embed + NER over the corpus, persist to disk.
+* Searcher  per-query work: load index, embed query, score, enrich.
+
+The Searcher never recomputes corpus embeddings — it reads the saved
+numpy array directly. Adding new documents is incremental: only the new
+texts are embedded and run through NER, then stacked onto the existing
+index.
+"""
+
+import json
+import os
+import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import spacy
+
+
+# =========================================================================
+# Indexer
+# =========================================================================
+
+class Indexer:
+    """Builds, persists, and incrementally extends a corpus index."""
+
+    EMB_FILE = "embeddings.npy"
+    TEXTS_FILE = "texts.json"
+    ENTS_FILE = "entities.json"
+
+    def __init__(self, tokenizer=None, model=None):
+        self.tokenizer = tokenizer
+        self.model = model
+        self.embeddings = None  # np.ndarray (n, 768)
+        self.texts = []
+        self.entity_df = pd.DataFrame(
+            columns=["text_index", "entity_text", "entity_label"]
+        )
+        self._nlp = None
+
+    # ---- internal helpers -------------------------------------------------
+
+    def _ensure_spacy(self):
+        if self._nlp is None:
+            self._nlp = spacy.load("en_core_web_sm")
+
+    def _embed(self, texts):
+        import torch
+        if self.tokenizer is None or self.model is None:
+            raise ValueError("Indexer needs tokenizer and model to embed.")
+
+        out = []
+        for text in texts:
+            inputs = self.tokenizer(
+                text, return_tensors="pt",
+                padding=True, truncation=True, max_length=512,
+            )
+            with torch.no_grad():
+                outputs = self.model(**inputs)
+            last = outputs.last_hidden_state
+            mask = inputs["attention_mask"].unsqueeze(-1).float()
+            summed = (last * mask).sum(dim=1)
+            counts = mask.sum(dim=1).clamp(min=1e-9)
+            out.append((summed / counts).squeeze(0).numpy())
+        return np.array(out)
+
+    def _ner(self, texts, offset=0):
+        self._ensure_spacy()
+        rows = []
+        for i, text in enumerate(texts):
+            for ent in self._nlp(text).ents:
+                rows.append({
+                    "text_index": i + offset,
+                    "entity_text": ent.text,
+                    "entity_label": ent.label_,
+                })
+        return pd.DataFrame(
+            rows, columns=["text_index", "entity_text", "entity_label"]
+        )
+
+    # ---- public API -------------------------------------------------------
+
+    def build(self, texts):
+        """Compute embeddings + entities for a fresh corpus."""
+        self.texts = list(texts)
+        self.embeddings = self._embed(texts)
+        self.entity_df = self._ner(texts)
+        return self
+
+    def add_documents(self, new_texts):
+        """Embed and NER only the new texts; existing rows are not touched."""
+        if self.embeddings is None:
+            return self.build(new_texts)
+
+        offset = len(self.texts)
+        new_embs = self._embed(new_texts)
+        new_ents = self._ner(new_texts, offset=offset)
+
+        self.embeddings = np.vstack([self.embeddings, new_embs])
+        self.texts.extend(new_texts)
+        self.entity_df = pd.concat(
+            [self.entity_df, new_ents], ignore_index=True
+        )
+        return self
+
+    def save(self, index_dir):
+        """Persist the index to a directory."""
+        Path(index_dir).mkdir(parents=True, exist_ok=True)
+        np.save(os.path.join(index_dir, self.EMB_FILE), self.embeddings)
+        with open(os.path.join(index_dir, self.TEXTS_FILE), "w") as f:
+            json.dump(self.texts, f)
+        self.entity_df.to_json(
+            os.path.join(index_dir, self.ENTS_FILE), orient="records"
+        )
+
+    @classmethod
+    def load(cls, index_dir, tokenizer=None, model=None):
+        """Load an existing index. Tokenizer/model only needed for add_documents."""
+        idx = cls(tokenizer=tokenizer, model=model)
+        idx.embeddings = np.load(os.path.join(index_dir, cls.EMB_FILE))
+        with open(os.path.join(index_dir, cls.TEXTS_FILE)) as f:
+            idx.texts = json.load(f)
+        idx.entity_df = pd.read_json(
+            os.path.join(index_dir, cls.ENTS_FILE), orient="records"
+        )
+        return idx
+
+
+# =========================================================================
+# Searcher
+# =========================================================================
+
+class Searcher:
+    """Queries a pre-built index. Only embeds the query; never re-embeds the corpus."""
+
+    def __init__(self, index, tokenizer, model):
+        # `index` can be an Indexer instance or a path to a saved index dir.
+        if isinstance(index, (str, os.PathLike)):
+            self.index = Indexer.load(index, tokenizer=tokenizer, model=model)
+        else:
+            self.index = index
+        self.tokenizer = tokenizer
+        self.model = model
+
+    def _embed_query(self, query):
+        import torch
+        inputs = self.tokenizer(
+            query, return_tensors="pt",
+            padding=True, truncation=True, max_length=512,
+        )
+        with torch.no_grad():
+            outputs = self.model(**inputs)
+        last = outputs.last_hidden_state
+        mask = inputs["attention_mask"].unsqueeze(-1).float()
+        summed = (last * mask).sum(dim=1)
+        counts = mask.sum(dim=1).clamp(min=1e-9)
+        return (summed / counts).squeeze(0).numpy()
+
+    def search(self, query, top_k=5):
+        """Return enriched results for a text query."""
+        q = self._embed_query(query)
+        embs = self.index.embeddings
+        texts = self.index.texts
+
+        q_norm = np.linalg.norm(q)
+        c_norms = np.linalg.norm(embs, axis=1)
+        denom = np.where(q_norm * c_norms == 0, 1e-9, q_norm * c_norms)
+        sims = (embs @ q) / denom
+
+        top = np.argsort(sims)[::-1][:top_k]
+        ent_df = self.index.entity_df
+
+        results = []
+        for i in top:
+            ent_rows = ent_df[ent_df["text_index"] == i]
+            results.append({
+                "text": texts[i],
+                "similarity": float(sims[i]),
+                "entities": [
+                    {"text": r["entity_text"], "label": r["entity_label"]}
+                    for _, r in ent_rows.iterrows()
+                ],
+            })
+        return results
+
+
+# =========================================================================
+# Benchmark: pre-computed index vs. on-the-fly rebuild per query
+# =========================================================================
+
+def benchmark(corpus_df, queries, tokenizer, model,
+              index_dir="./_bench_index", n_repeats=3):
+    """Time pre-computed search vs. naive rebuild-per-query.
+
+    The naive baseline mimics what happens if a user has no index and
+    re-embeds the whole corpus + reruns NER for every query.
+    """
+    from semantic_pipeline import (
+        compute_embeddings, run_ner, semantic_search, enrich_with_entities,
+    )
+
+    texts = corpus_df["text"].tolist()
+
+    # Build & save the index once
+    print("Building index...")
+    Indexer(tokenizer, model).build(texts).save(index_dir)
+    searcher = Searcher(index_dir, tokenizer, model)
+
+    # 1) Pre-computed: only the query embedding + similarity per call
+    pre = []
+    for _ in range(n_repeats):
+        for q in queries:
+            t0 = time.perf_counter()
+            _ = searcher.search(q, top_k=5)
+            pre.append(time.perf_counter() - t0)
+
+    # 2) On-the-fly: rebuild everything per query (worst-case naive baseline)
+    naive = []
+    for _ in range(n_repeats):
+        for q in queries:
+            t0 = time.perf_counter()
+            ent = run_ner(texts)
+            corpus_embs = compute_embeddings(texts, tokenizer, model)
+            q_emb = compute_embeddings([q], tokenizer, model)[0]
+            res = semantic_search(q_emb, corpus_embs, texts, top_k=5)
+            _ = enrich_with_entities(res, ent, texts)
+            naive.append(time.perf_counter() - t0)
+
+    return {
+        "precomputed_avg_s": float(np.mean(pre)),
+        "precomputed_p95_s": float(np.percentile(pre, 95)),
+        "onthefly_avg_s": float(np.mean(naive)),
+        "speedup_x": float(np.mean(naive) / max(np.mean(pre), 1e-9)),
+        "n_queries": len(queries),
+        "n_repeats": n_repeats,
+        "corpus_size": len(texts),
+    }
+
+
+# ---------- Demo -----------------------------------------------------------
+
+if __name__ == "__main__":
+    from transformers import AutoTokenizer, AutoModel
+    from semantic_pipeline import load_and_preprocess
+
+    df = load_and_preprocess("data/climate_articles.csv")
+    tokenizer = AutoTokenizer.from_pretrained("distilbert-base-uncased")
+    model = AutoModel.from_pretrained("distilbert-base-uncased")
+    model.eval()
+
+    with open("data/example_queries.txt") as f:
+        queries = [line.strip() for line in f if line.strip()]
+
+    # End-to-end demo of incremental indexing + search
+    texts = df["text"].tolist()
+    half = len(texts) // 2
+
+    idx = Indexer(tokenizer, model).build(texts[:half])
+    print(f"Initial index: {len(idx.texts)} docs, embs={idx.embeddings.shape}")
+
+    idx.add_documents(texts[half:])
+    print(f"After add:     {len(idx.texts)} docs, embs={idx.embeddings.shape}")
+
+    idx.save("./climate_index")
+    searcher = Searcher("./climate_index", tokenizer, model)
+
+    print("\nSample search:")
+    for r in searcher.search(queries[0], top_k=3):
+        print(f"  {r['similarity']:.3f}  | {r['text'][:80]}...")
+
+    print("\nBenchmark:")
+    print(json.dumps(benchmark(df, queries, tokenizer, model), indent=2))
